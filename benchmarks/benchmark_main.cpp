@@ -4,7 +4,7 @@
 // NOTE: this is a SOFTWARE benchmark, not a latency benchmark. Numbers are
 // wall-clock (std::chrono::steady_clock) on whatever machine runs it — no
 // core pinning, no warm-cache discipline, no kernel bypass. They demonstrate
-// the data structure's asymptotics, not HFT-grade latency (see README §9).
+// the data structure's asymptotics, not HFT-grade latency (see README §10).
 //
 // Memory is measured as process private bytes (Windows: GetProcessMemoryInfo;
 // Linux: /proc/self/status VmRSS), sampled while ONE book grows through

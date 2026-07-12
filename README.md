@@ -164,7 +164,9 @@ orders — and requires the final audit to run against a populated book.
 - process memory at 10k / 100k / 1M resting orders, with bytes-per-order
 
 This is a **software benchmark** (wall-clock `std::chrono`), not an HFT
-latency measurement — see §9 for what that distinction hides.
+latency measurement — see §10 for what that distinction hides. Per-operation
+latency percentiles (p50/p99/p99.9) are covered separately in §8's
+`latency_benchmark`.
 
 Actual output — Intel Core i7-14700HX, 32 GB RAM, Windows 11,
 MSVC 19.51 x64 `/O2` Release, single thread (2026-07-09):
@@ -190,7 +192,92 @@ Roughly: ~3.4M inserts/s, ~2.2M cancels/s, 2–3M fills/s while matching, and
 share, and ID-index entry). Numbers are machine-dependent; treat them as
 demonstrating the data structure's asymptotics, not absolute performance.
 
-## 8. How to build and run
+## 8. Concurrency & thread safety
+
+The engine ships in two forms: the single-threaded `MatchingEngine`
+(unchanged — zero lock overhead for callers that don't need threads) and
+`ConcurrentMatchingEngine`, a coarse-grained thread-safe wrapper: one
+`std::shared_mutex`, writes exclusive, reads shared.
+
+**Why coarse-grained.** Matching is a multi-level transaction: one market
+order sweeps many price levels and updates the ID index, level aggregates,
+trade tape, and clock as a unit, and the FOK feasibility pre-check is
+check-then-act across an unbounded set of levels. Per-level locks would have
+to hold every crossed level plus both side maps plus the index, in a global
+order, for the whole operation — "fine-grained" in name only, with deadlock
+risk added. One lock gives a one-paragraph correctness argument instead:
+every write is exclusive and every read is shared, so every observable state
+is a state that existed between two complete operations — torn reads are
+impossible by construction. (Real venues sidestep this architecturally: one
+single-writer matching thread per instrument fed by lock-free queues,
+LMAX-style — see §10.)
+
+**Concurrent correctness gate** (`concurrent_stress_test` — 5/5 PASS, exit 0;
+also 5/5 clean under AddressSanitizer):
+
+| # | Test | Result |
+|---|------|--------|
+| C1 | 8 threads × 10,000 inserts at overlapping price levels, plus all 8 threads racing to claim the *same* order id | 80,001 resting exactly, 1 contested-id winner, integrity audit clean — no lost or duplicated orders |
+| C2 | cancel-while-match: one thread sweeps with market orders while another hammers cancels (100,000 ops) | 31,578 filled + 28,422 cancelled = 60,000 exactly — every order reached exactly one final state; zero double-fills; zero use-after-free (ASan-clean) |
+| C3 | 8 snapshot readers vs 4 writers for 5 seconds | 1,823,712 snapshots validated against 5.8M writes — zero torn reads (no crossed book, no zero-quantity level, no non-monotone ladder) |
+| C4 | deadlock | trivially impossible with one lock (stated explicitly, not skipped: no recursive acquisition, never held across an external call, no second lock to order against) — plus a 16-thread, 5.4M-op max-contention liveness hammer; all threads joined |
+| C5 | throughput scaling at 1/2/4/8/16 threads | table below |
+
+**Throughput under contention — the honest coarse-lock number** (400,000
+inserts, fixed total work, i7-14700HX, MSVC /O2):
+
+| threads | inserts/sec |
+|--------:|------------:|
+| unlocked single-threaded baseline | 2,603,807 |
+| 1 (locked) | 2,592,568 |
+| 2 | 2,377,847 |
+| 4 | 2,171,502 |
+| 8 | 1,791,457 |
+| 16 | 500,521 |
+
+Uncontended, the lock costs about 0.4%. Beyond that, adding threads makes
+things *worse*, not better — at 16 threads the locked engine runs 5× slower
+than one thread alone, because writes serialize on the exclusive lock and
+extra threads contribute only lock handoff and cache-line traffic. That is
+the fundamental coarse-lock tradeoff, reported rather than hidden. The fix
+is architectural (single-writer per instrument, or per-level locking with
+its own complexity bill), not a faster mutex.
+
+**Latency percentiles** (`latency_benchmark`: 100,000 single-operation
+samples per scenario, first 1,000 ops discarded as warm-up, exact
+sorted-array percentiles, measured clock granularity 100 ns):
+
+| INSERT, ns | p50 | p95 | p99 | p99.9 | max |
+|---|--:|--:|--:|--:|--:|
+| single-threaded (no lock) | 200 | 400 | 600 | 32,100 | 3,765,500 |
+| locked, uncontended | 200 | 400 | 600 | 28,200 | 3,547,900 |
+| locked, 3 contending writers | 300 | 600 | 17,800 | 499,900 | 9,031,800 |
+
+| MATCH (market order, 10 fills/op), ns | p50 | p95 | p99 | p99.9 | max |
+|---|--:|--:|--:|--:|--:|
+| single-threaded (no lock) | 3,100 | 4,700 | 7,400 | 19,300 | 53,437,700 |
+| locked, uncontended | 3,100 | 4,200 | 6,400 | 18,100 | 53,123,200 |
+| locked, 3 contending writers | 4,600 | 7,400 | 155,400 | 759,400 | 6,203,900 |
+
+(The CANCEL table follows the same pattern — run `latency_benchmark` for all
+three.) How to read this: uncontended locking is invisible at the median —
+differences are below the 100 ns clock tick, and cells where "locked" appears
+marginally *faster* than unlocked are measurement noise, not magic.
+Contention is a **tail** phenomenon: p50 barely moves while p99/p99.9 blow
+out 25–500× as the measured thread queues behind other writers. Max values
+include OS scheduler noise (no core pinning) — that's methodology, stated,
+not excused.
+
+**Sanitizers, honestly.** The concurrent gate runs clean under
+AddressSanitizer (`-DLOB_ENABLE_ASAN=ON`) — that covers the use-after-free
+class. ThreadSanitizer is **not supported by MSVC**, the toolchain used
+here, so these tests prove the absence of *observed* failures plus a
+by-construction linearization argument — not a TSan-verified absence of data
+races. TSan under clang/gcc (a Linux CI job) is the named next step, because
+TSan flags racy accesses even on runs where the race causes no visible
+failure.
+
+## 9. How to build and run
 
 Requires CMake ≥ 3.14 and any C++17 compiler (MSVC, g++, clang). No
 external dependencies.
@@ -199,21 +286,29 @@ external dependencies.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 
-# the three targets:
-./build/correctness_test    # the 12-test gate (exit code 0 = all pass)
-./build/order_book_sim      # the readable demo (AAPL_SIM)
-./build/benchmark_main      # throughput + memory table
+# the five targets:
+./build/correctness_test         # the 12-test gate (exit code 0 = all pass)
+./build/concurrent_stress_test   # the 5-test concurrency gate (exit 0 = pass)
+./build/order_book_sim           # the readable demo (AAPL_SIM)
+./build/benchmark_main           # throughput + memory table
+./build/latency_benchmark        # per-op latency percentiles (ST vs locked)
+
+# optional sanitizer builds:
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Release -DLOB_ENABLE_ASAN=ON   # MSVC & clang/gcc
+cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Release -DLOB_ENABLE_TSAN=ON   # clang/gcc only
 ```
 
 Without CMake (g++ directly):
 
 ```bash
 g++ -O2 -std=c++17 -Iinclude src/*.cpp tests/correctness_test.cpp -o correctness_test
+g++ -O2 -std=c++17 -Iinclude src/*.cpp tests/concurrent_stress_test.cpp -o concurrent_stress_test -pthread
 g++ -O2 -std=c++17 -Iinclude src/*.cpp examples/main.cpp -o order_book_sim
 g++ -O2 -std=c++17 -Iinclude src/*.cpp benchmarks/benchmark_main.cpp -o benchmark_main -lpsapi   # -lpsapi on Windows only
+g++ -O2 -std=c++17 -Iinclude src/*.cpp benchmarks/latency_benchmark.cpp -o latency_benchmark -pthread
 ```
 
-## 9. What a production system would add (and this one honestly doesn't have)
+## 10. What a production system would add (and this one honestly doesn't have)
 
 This simulator is optimized for *demonstrable correctness*, not speed. A real
 exchange-facing or HFT-grade engine adds, roughly in order of impact:
